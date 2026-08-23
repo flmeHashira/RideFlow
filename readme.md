@@ -19,18 +19,36 @@
 
 ---
 
+### 📸 Databricks Dashboard
+
+![Databricks Full-Scale Dashboard](assets/databricks-dashboard.png)
+
+*Full-scale analytics generated from the complete January–March 2026 TLC dataset using Apache Spark on Databricks.*
+
+---
+
 ### 📌 At a Glance
 
-|                   |                                       |
-| ----------------- | ------------------------------------- |
-| **Source**        | NYC TLC Trip Record Data              |
-| **Scale**         | 210K trips                            |
-| **Storage**       | Apache Parquet with Hive partitioning |
-| **Processing**    | Python + Polars                       |
-| **Analytics**     | DuckDB                                |
-| **Visualization** | Streamlit + Plotly                    |
-| **Key Challenge** | Late, duplicate & out-of-order events |
-| **Pipeline**      | Bronze → Silver → Gold                |
+|                           |                                                          |
+| ------------------------- | -------------------------------------------------------- |
+| **Source**                | NYC TLC Trip Record Data                                 |
+| **Full-Scale Processing** | **11M+ trips processed with Apache Spark on Databricks** |
+| **GitHub Demo Dataset**   | 210K trips                                               |
+| **Storage**               | Apache Parquet with Hive partitioning                    |
+| **Processing**            | Python + Polars + Apache Spark                           |
+| **Analytics**             | DuckDB                                                   |
+| **Visualization**         | Streamlit + Plotly                                       |
+| **Key Challenge**         | Late, duplicate & out-of-order events                    |
+| **Pipeline**              | Bronze → Silver → Gold                                   |
+
+> **Why two dataset sizes?**
+>
+> The GitHub repository uses a **210K-trip sample** so the complete event simulation and Bronze → Silver → Gold pipeline can be reproduced locally without requiring the full raw TLC dataset.
+>
+> Separately, the architecture was tested at full scale using **Apache Spark on Databricks**, processing **11M+ NYC TLC trips across January–March 2026**.
+>
+> This provides both a lightweight, reproducible local implementation and a demonstration of how the architecture scales to significantly larger datasets.
+
 
 ---
 
@@ -114,6 +132,10 @@ graph TD
 ```
 
 ---
+
+### 📚 Data Source
+
+This project uses the **New York City Taxi & Limousine Commission (TLC) Trip Record Data**.
 
 ### 🚀 How to Run Locally
 
