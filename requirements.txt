@@ -6,3 +6,4 @@ pyyaml
 tqdm
 streamlit
 plotly
+confluent-kafka

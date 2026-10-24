@@ -145,27 +145,3 @@ if __name__ == '__main__':
                 f.write(json.dumps(event) + '\n')
 
         chunk_events = []
-
-
-        # grouped_events  = defaultdict(list)
-        # In memory dict for all chunks
-        # for event in chunk_events:
-        #     event_date = event['timestamp'][:10] # grabs "2024-01-01"
-        #     folder_path = f"data/landing/ingest_year={event_date[:4]}/ingest_month={event_date[5:7]}/ingest_day={event_date[8:10]}"
-        #     grouped_events[folder_path].append(event)
-
-        # for folder_path, event_list in grouped_events.items():
-        #     os.makedirs(folder_path, exist_ok=True)
-
-        #     file_path = folder_path + '/events_001.jsonl'
-
-        #     with open(file_path, 'a') as f:
-        #         for event in event_list:
-        #             f.write(json.dumps(event) + '\n')
-
-
-        
-
-
-
-
