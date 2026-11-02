@@ -1,4 +1,26 @@
 services:
+  spark-smoke:
+    image: apache/spark:4.0.2-python3
+    container_name: spark_local
+    user: root
+    environment:
+      HOME: /tmp
+    depends_on:
+      broker:
+        condition: service_healthy
+    volumes:
+      - ./v2:/opt/spark/work-dir/v2:ro
+    command:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - "local[*]"
+      - --conf
+      - spark.jars.ivy=/tmp/.ivy2
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.13:4.0.2
+      - /opt/spark/work-dir/v2/spark_smoke.py
+
+
   broker:
     image: apache/kafka:latest
     container_name: broker
