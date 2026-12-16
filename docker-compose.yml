@@ -51,12 +51,15 @@ services:
         start_period: 10s
 
   producer:
-    build: .
-    container_name: rideflow_producer
-    depends_on:
-      broker:
-        condition: service_healthy
-    environment:
-      - KAFKA_BOOTSTRAP_SERVERS=broker:9092
-    volumes:
-      - ./data:/app/data
+      build:
+        context: .
+        dockerfile: Dockerfile
+      container_name: rideflow_producer
+      depends_on:
+        broker:
+          condition: service_healthy
+      environment:
+        KAFKA_BOOTSTRAP_SERVERS: broker:9092
+        CHAOS_EVENTS_FILE: /app/data/queue/v2/chaos/events.jsonl
+      volumes:
+        - ./data:/app/data
