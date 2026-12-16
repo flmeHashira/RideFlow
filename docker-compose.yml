@@ -9,7 +9,9 @@ services:
       broker:
         condition: service_healthy
     volumes:
-      - ./v2:/opt/spark/work-dir/v2:ro
+        - ./v2:/opt/spark/work-dir/v2:ro
+        - ./data:/opt/rideflow/data
+        - ./checkpoints:/opt/rideflow/checkpoints
     command:
       - /opt/spark/bin/spark-submit
       - --master
@@ -18,7 +20,7 @@ services:
       - spark.jars.ivy=/tmp/.ivy2
       - --packages
       - org.apache.spark:spark-sql-kafka-0-10_2.13:4.0.2
-      - /opt/spark/work-dir/v2/spark_smoke.py
+      - /opt/spark/work-dir/v2/bronze_local.py
 
 
   broker:
