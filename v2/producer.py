@@ -8,7 +8,7 @@ from confluent_kafka.admin import AdminClient, NewTopic
 
 # Configuration
 KAFKA_BROKER = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-TOPIC_NAME = "ride_events"
+TOPIC_NAME = os.getenv("KAFKA_TOPIC", "ride_events").strip()
 
 INPUT_FILE = os.getenv(
     "CHAOS_EVENTS_FILE",
@@ -77,6 +77,9 @@ def get_message_key(raw_event):
 
 
 def main():
+    if not TOPIC_NAME:
+        raise ValueError("KAFKA_TOPIC must be a non-empty Kafka topic name.")
+
     if EVENTS_PER_SECOND < 0:
         raise ValueError("EVENTS_PER_SECOND cannot be negative.")
 
@@ -168,8 +171,16 @@ def main():
     print(f"Still pending:      {pending:,}")
     print(f"Elapsed time:       {elapsed:.2f} seconds")
 
-    if pending > 0 or stats["failed"] > 0:
-        print("❌ Producer finished with delivery issues.")
+    if (
+        pending > 0
+        or stats["failed"] > 0
+        or stats["delivered"] != events_queued
+    ):
+        print(
+            "❌ Producer finished with delivery issues. "
+            f"Queued={events_queued}, delivered={stats['delivered']}, "
+            f"failed={stats['failed']}, pending={pending}."
+        )
         return 1
 
     print("✅ All records delivered successfully.")
