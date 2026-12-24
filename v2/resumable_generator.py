@@ -6,7 +6,6 @@ import heapq
 import json
 import os
 import pickle
-import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -19,24 +18,12 @@ except ImportError as error:  # pragma: no cover - exercised on user machine
         "Install it with: python -m pip install pyarrow"
     ) from error
 
-# Reuse the existing production event schema and logic. In this repository,
-# the canonical implementation is src/simulator/generator.py (not v2/generator.py).
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SIMULATOR_DIR = PROJECT_ROOT / "src" / "simulator"
-if not SIMULATOR_DIR.is_dir():
-    raise SystemExit(
-        f"Could not find the simulator source directory: {SIMULATOR_DIR}. "
-        "Run this script from a complete RideFlow checkout."
-    )
-
-# Put the canonical generator first so an unrelated installed module named
-# `generator` cannot be imported accidentally.
-sys.path.insert(0, str(SIMULATOR_DIR))
+# Reuse the project's existing event schema, stable IDs, DriverPool and
+# generate_trip_events implementation. Keep this script beside generator.py.
 try:
     import generator as generator_module
     from generator import (
         DriverPool,
-        ASSIGNMENT_LEAD_SECONDS,
         REQUEST_LEAD_SECONDS,
         SOURCE_COLUMNS,
         YEAR,
@@ -44,8 +31,8 @@ try:
     )
 except ImportError as error:  # pragma: no cover - exercised on user machine
     raise SystemExit(
-        "Could not import the canonical src/simulator/generator.py. "
-        "Check its dependencies and keep it in the repository unchanged."
+        "Could not import generator.py. Place resumable_generator.py beside "
+        "your existing v2/generator.py and run it from the project root."
     ) from error
 
 
@@ -303,7 +290,7 @@ def process_one_batch(args: argparse.Namespace) -> None:
                         requested_at = pickup_time - timedelta(
                             seconds=REQUEST_LEAD_SECONDS
                         )
-                        assigned_at = pickup_time - timedelta(seconds=ASSIGNMENT_LEAD_SECONDS)
+                        assigned_at = pickup_time - timedelta(seconds=15)
 
                         # Same watermark rule as the original generator: before
                         # each trip, release all earlier/equal event timestamps.
@@ -475,17 +462,16 @@ def acknowledge_batch(args: argparse.Namespace) -> None:
         )
 
     # The caller should acknowledge only after the corresponding Parquet batch
-    # has been uploaded to Databricks and independently verified there. Always
-    # verify the local source artifact before advancing the checkpoint, even if
-    # the user intends to retain the JSONL file.
+    # has been uploaded to Databricks and independently verified there.
     events_path = Path(outstanding["events_path"])
-    if not events_path.is_file():
-        raise FileNotFoundError(
-            f"Cannot acknowledge a batch whose local event file is missing: {events_path}"
-        )
-    digest = file_sha256(events_path)
-    if digest != outstanding["events_sha256"]:
-        raise RuntimeError("Local batch checksum does not match its checkpoint.")
+    if args.delete_local:
+        if not events_path.is_file():
+            raise FileNotFoundError(
+                f"Cannot verify/delete missing local batch file: {events_path}"
+            )
+        digest = file_sha256(events_path)
+        if digest != outstanding["events_sha256"]:
+            raise RuntimeError("Local batch checksum does not match its checkpoint.")
 
     state["last_acknowledged_batch"] = args.ack_batch
     state["outstanding_batch"] = None

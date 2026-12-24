@@ -1,189 +1,180 @@
+from __future__ import annotations
+
 import json
 import os
 import time
+from pathlib import Path
+from datetime import datetime, timezone
 
-from confluent_kafka import Producer
+from confluent_kafka import Consumer, Producer, TopicPartition
 from confluent_kafka.admin import AdminClient, NewTopic
 
-
-# Configuration
-KAFKA_BROKER = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-TOPIC_NAME = os.getenv("KAFKA_TOPIC", "ride_events").strip()
-
-INPUT_FILE = os.getenv(
-    "CHAOS_EVENTS_FILE",
-    "data/queue/v2/chaos/events.jsonl"
-)
-
-EVENTS_PER_SECOND = float(os.getenv("EVENTS_PER_SECOND", "0"))
-PROGRESS_INTERVAL = 5000
-FLUSH_TIMEOUT_SECONDS = 30
+BROKER = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+TOPIC = os.getenv("KAFKA_TOPIC", "rideflow_v2_scale_1m_20261219")
+INPUT_FILE = Path(os.getenv(
+    "CHAOS_EVENTS_FILE", "data/queue/v2/chaos/events.jsonl"
+))
+MANIFEST_FILE = Path(os.getenv(
+    "PRODUCER_MANIFEST_FILE", "data/queue/v2/producer_manifest.json"
+))
+PROGRESS_INTERVAL = int(os.getenv("PROGRESS_INTERVAL", "50000"))
+FLUSH_TIMEOUT_SECONDS = int(os.getenv("FLUSH_TIMEOUT_SECONDS", "900"))
 
 
-# Kafka Delivery Callback
-def delivery_report(err, msg, stats):
-    if err is not None:
-        stats["failed"] += 1
-        print(f"❌ Delivery failed: {err}")
-    else:
-        stats["delivered"] += 1
+def atomic_json(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, allow_nan=False)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
-# Kafka Topic Creation
-def setup_kafka_topic():
-    admin_client = AdminClient({
-        "bootstrap.servers": KAFKA_BROKER
-    })
-
-    new_topic = NewTopic(
-        TOPIC_NAME,
-        num_partitions=3,
-        replication_factor=1
-    )
-
-    futures = admin_client.create_topics([new_topic])
-
+def ensure_topic() -> None:
+    admin = AdminClient({"bootstrap.servers": BROKER})
+    futures = admin.create_topics([
+        NewTopic(TOPIC, num_partitions=3, replication_factor=1)
+    ])
     for topic, future in futures.items():
         try:
             future.result()
-            print(f"✅ Topic {topic} created.")
-
-        except Exception as e:
-            if "already exists" in str(e).lower():
-                print(f"✅ Topic {topic} already exists.")
-            else:
-                raise RuntimeError(
-                    f"❌ Failed to create topic {topic}: {e}"
-                )
+            print(f"Created topic: {topic}")
+        except Exception as exc:
+            if "already exists" not in str(exc).lower():
+                raise
+            print(f"Topic already exists: {topic}")
 
 
-# Extract trip_id for the Kafka message key.
-# Do not re-serialize or modify the original event.
-def get_message_key(raw_event):
+def get_high_watermarks() -> dict[str, int]:
+    consumer = Consumer({
+        "bootstrap.servers": BROKER,
+        "group.id": f"rideflow-offset-probe-{os.getpid()}",
+        "enable.auto.commit": False,
+        "auto.offset.reset": "earliest",
+    })
     try:
-        event = json.loads(raw_event)
+        metadata = consumer.list_topics(TOPIC, timeout=30)
+        topic_metadata = metadata.topics.get(TOPIC)
+        if topic_metadata is None or topic_metadata.error is not None:
+            raise RuntimeError(f"Cannot inspect Kafka topic {TOPIC}: {getattr(topic_metadata, 'error', None)}")
+        offsets = {}
+        for partition_id in sorted(topic_metadata.partitions):
+            _low, high = consumer.get_watermark_offsets(
+                TopicPartition(TOPIC, partition_id), timeout=30, cached=False
+            )
+            offsets[str(partition_id)] = int(high)
+        return offsets
+    finally:
+        consumer.close()
+
+
+def message_key(raw: str):
+    try:
+        event = json.loads(raw)
     except json.JSONDecodeError:
         return None
-
-    if not isinstance(event, dict):
+    if not isinstance(event, dict) or event.get("trip_id") is None:
         return None
-
-    trip_id = event.get("trip_id")
-
-    if trip_id is None:
-        return None
-
-    return str(trip_id).encode("utf-8")
+    return str(event["trip_id"]).encode("utf-8")
 
 
-def main():
-    if not TOPIC_NAME:
-        raise ValueError("KAFKA_TOPIC must be a non-empty Kafka topic name.")
+def main() -> int:
+    if not INPUT_FILE.is_file():
+        raise FileNotFoundError(INPUT_FILE)
+    if MANIFEST_FILE.exists():
+        raise FileExistsError(
+            f"Producer manifest already exists: {MANIFEST_FILE}. "
+            "Use a fresh batch directory/topic for a retry; do not republish blindly."
+        )
 
-    if EVENTS_PER_SECOND < 0:
-        raise ValueError("EVENTS_PER_SECOND cannot be negative.")
-
-    if EVENTS_PER_SECOND > 0:
-        print(f"Publishing rate: {EVENTS_PER_SECOND} events/sec")
-    else:
-        print("Publishing rate: unlimited")
-
-    print(f"Input: {INPUT_FILE}")
-    print(f"Kafka broker: {KAFKA_BROKER}")
-
-    setup_kafka_topic()
+    ensure_topic()
+    starting_offsets = get_high_watermarks()
+    stats = {"queued": 0, "delivered": 0, "failed": 0, "unkeyed": 0}
+    started = time.monotonic()
 
     producer = Producer({
-        "bootstrap.servers": KAFKA_BROKER,
+        "bootstrap.servers": BROKER,
         "enable.idempotence": True,
-        "acks": "all"
+        "acks": "all",
+        "compression.type": "lz4",
+        "linger.ms": 20,
+        "batch.num.messages": 10000,
+        "message.timeout.ms": 300000,
     })
 
-    stats = {
-        "delivered": 0,
-        "failed": 0,
-        "unkeyed": 0
-    }
+    def delivery(err, msg):
+        if err is not None:
+            stats["failed"] += 1
+            if stats["failed"] <= 20:
+                print(f"DELIVERY ERROR: {err}")
+        else:
+            stats["delivered"] += 1
 
-    callback = lambda err, msg: delivery_report(err, msg, stats)
-
-    events_queued = 0
-    start_time = time.monotonic()
-
-    try:
-        with open(INPUT_FILE, "r", encoding="utf-8") as file:
-
-            for line_number, line in enumerate(file, start=1):
-                raw_event = line.rstrip("\r\n")
-
-                if not raw_event.strip():
-                    continue
-
-                # Preserve the original JSON as the Kafka message value.
-                value = raw_event.encode("utf-8")
-
-                # Extract trip_id without changing the event.
-                key = get_message_key(raw_event)
-
-                if key is None:
-                    stats["unkeyed"] += 1
-
-                # Handle a full producer queue without dropping messages.
-                while True:
-                    try:
-                        producer.produce(
-                            TOPIC_NAME,
-                            key=key,
-                            value=value,
-                            callback=callback
-                        )
-                        break
-
-                    except BufferError:
-                        producer.poll(1)
-
-                producer.poll(0)
-                events_queued += 1
-
-                if events_queued % PROGRESS_INTERVAL == 0:
-                    elapsed = time.monotonic() - start_time
-                    speed = events_queued / elapsed if elapsed > 0 else 0
-
-                    print(
-                        f"Queued: {events_queued:,} | "
-                        f"Rate: {speed:.1f} events/sec"
+    with INPUT_FILE.open("r", encoding="utf-8") as src:
+        for line_no, line in enumerate(src, 1):
+            raw = line.rstrip("\r\n")
+            if not raw.strip():
+                continue
+            key = message_key(raw)
+            if key is None:
+                stats["unkeyed"] += 1
+            while True:
+                try:
+                    producer.produce(
+                        TOPIC, key=key, value=raw.encode("utf-8"), callback=delivery
                     )
+                    break
+                except BufferError:
+                    producer.poll(1)
+            producer.poll(0)
+            stats["queued"] += 1
+            if stats["queued"] % PROGRESS_INTERVAL == 0:
+                elapsed = time.monotonic() - started
+                print(
+                    f"Queued {stats['queued']:,} | delivered callbacks "
+                    f"{stats['delivered']:,} | {stats['queued']/max(elapsed, 0.001):,.0f} records/sec"
+                )
 
-                if EVENTS_PER_SECOND > 0:
-                    time.sleep(1 / EVENTS_PER_SECOND)
+    pending = producer.flush(FLUSH_TIMEOUT_SECONDS)
+    ending_offsets = get_high_watermarks()
+    elapsed = time.monotonic() - started
+    offset_delta = sum(
+        ending_offsets[p] - starting_offsets[p] for p in starting_offsets
+    )
 
-    finally:
-        # Wait for outstanding messages and trigger delivery callbacks.
-        pending = producer.flush(FLUSH_TIMEOUT_SECONDS)
+    manifest = {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "topic": TOPIC,
+        "bootstrap_servers": BROKER,
+        "input_file": str(INPUT_FILE),
+        "starting_offsets": starting_offsets,
+        "ending_offsets": ending_offsets,
+        "spark_starting_offsets": {TOPIC: starting_offsets},
+        "spark_ending_offsets": {TOPIC: ending_offsets},
+        "records_queued": stats["queued"],
+        "records_delivered": stats["delivered"],
+        "delivery_failures": stats["failed"],
+        "records_without_key": stats["unkeyed"],
+        "still_pending": pending,
+        "offset_delta": offset_delta,
+        "elapsed_seconds": round(elapsed, 3),
+        "records_per_second": round(stats["queued"] / max(elapsed, 0.001), 2),
+    }
+    atomic_json(MANIFEST_FILE, manifest)
 
-    elapsed = time.monotonic() - start_time
+    print("\nPRODUCER SUMMARY")
+    print(json.dumps(manifest, indent=2))
 
-    print("\n========== Producer Summary ==========")
-    print(f"Records queued:     {events_queued:,}")
-    print(f"Records delivered:  {stats['delivered']:,}")
-    print(f"Delivery failures:  {stats['failed']:,}")
-    print(f"Records without key:{stats['unkeyed']:,}")
-    print(f"Still pending:      {pending:,}")
-    print(f"Elapsed time:       {elapsed:.2f} seconds")
-
-    if (
-        pending > 0
-        or stats["failed"] > 0
-        or stats["delivered"] != events_queued
-    ):
-        print(
-            "❌ Producer finished with delivery issues. "
-            f"Queued={events_queued}, delivered={stats['delivered']}, "
-            f"failed={stats['failed']}, pending={pending}."
+    if pending or stats["failed"] or stats["queued"] != stats["delivered"]:
+        raise RuntimeError("Kafka delivery did not fully succeed. Do not continue with Bronze.")
+    if offset_delta != stats["delivered"]:
+        raise RuntimeError(
+            f"Kafka offset delta {offset_delta:,} != delivered {stats['delivered']:,}. "
+            "Check for another producer writing to this topic."
         )
-        return 1
-
-    print("✅ All records delivered successfully.")
+    print("PRODUCER DELIVERY AND OFFSET RECONCILIATION: PASS")
     return 0
 
 
